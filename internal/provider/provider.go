@@ -38,6 +38,10 @@ type Provider interface {
 	// 現在値との union を取る必要がある。この現在値は Apply 呼び出し前の
 	// Read 結果を実装側で保持して使ってもよいし、Apply 内で改めて
 	// Read を呼び直してもよい（どちらを選ぶかは実装の自由）。
+	//
+	// エラー時、実装は途中経過（それまでの成功件数を反映した非nilの
+	// *ApplyResult）を返してもよい。ただし呼び出し側は err != nil の場合、
+	// 結果の値を参考情報としてのみ扱い、成功とみなしてはならない。
 	Apply(ctx context.Context, params ApplyParams) (*ApplyResult, error)
 }
 
