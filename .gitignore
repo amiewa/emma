@@ -30,3 +30,36 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+# OS files
+.DS_Store
+Thumbs.db
+*.identifier
+*:Zone.Identifier
+
+
+# Dependencies
+node_modules/
+package-lock.json
+
+# Agent
+.agents/
+.claude/
+.gemini/
+tasks/
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+CLAUDE.local.md
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# emma runtime files
+/config.yaml
+/state/*
+!/state/.gitkeep
+/emma
+/cmd/emma/emma

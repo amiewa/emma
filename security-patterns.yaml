@@ -1,0 +1,112 @@
+# カスタムセキュリティパターン
+# 対象言語: Python / TypeScript / JavaScript / Go
+# 外部連携: AI API（Anthropic・OpenAI）/ データベース / ファイルシステム
+#
+# 注意: このファイルは組み込みルールへの追加であり、無効化はできません。
+#       誤検知が多い場合は exclude_paths で調整してください。
+
+patterns:
+
+  # ============================================================
+  # シークレット・認証情報
+  # ============================================================
+
+  - rule_name: anthropic_api_key
+    substrings: ["sk-ant-"]
+    reminder: "Anthropic API キーのハードコードを検出。ANTHROPIC_API_KEY 環境変数から読み込んでください。"
+
+  - rule_name: openai_api_key
+    substrings: ["sk-proj-"]
+    reminder: "OpenAI API キーのハードコードを検出。OPENAI_API_KEY 環境変数から読み込んでください。"
+
+  - rule_name: aws_access_key
+    substrings: ["AKIA"]
+    reminder: "AWS アクセスキーのプレフィックスを検出。IAM ロールまたは環境変数を使用してください。"
+    exclude_paths: ["**/*.md", "**/*.txt", "**/*.yaml", "**/*.yml"]
+
+  # ============================================================
+  # Python: 危険なコード実行
+  # ============================================================
+
+  - rule_name: python_eval
+    regex: "\\beval\\("
+    reminder: "eval() は任意コード実行のリスクがあります。外部データやユーザー入力を渡していないか確認してください。"
+    paths: ["**/*.py"]
+
+  - rule_name: python_exec
+    regex: "\\bexec\\("
+    reminder: "exec() は任意コード実行のリスクがあります。外部データやユーザー入力を渡していないか確認してください。"
+    paths: ["**/*.py"]
+
+  - rule_name: python_shell_true
+    regex: "shell\\s*=\\s*True"
+    reminder: "shell=True はコマンドインジェクションのリスクがあります。引数をリスト形式で渡し shell=False（デフォルト）を使用してください。"
+    paths: ["**/*.py"]
+
+  # ============================================================
+  # Python: 危険なデシリアライズ
+  # ============================================================
+
+  - rule_name: python_pickle
+    substrings: ["pickle.loads(", "pickle.load("]
+    reminder: "pickle は信頼できない入力（外部データ・API レスポンス）のデシリアライズには使用しないでください。json を推奨します。"
+    paths: ["**/*.py"]
+
+  - rule_name: python_yaml_unsafe
+    regex: "yaml\\.load\\("
+    reminder: "yaml.load() は任意コード実行のリスクがあります。yaml.safe_load() を使用してください。"
+    paths: ["**/*.py"]
+
+  # ============================================================
+  # Python: SQL インジェクション
+  # ============================================================
+
+  - rule_name: python_sql_fstring
+    regex: "f['\"].*\\b(SELECT|INSERT|UPDATE|DELETE|DROP)\\b"
+    reminder: "f-string で SQL クエリを組み立てるのはインジェクションのリスクがあります。パラメーター化クエリ（%s / ? / :name）を使用してください。"
+    paths: ["**/*.py"]
+    exclude_paths: ["**/test_*.py", "**/*_test.py", "**/testdata/**"]
+
+  # ============================================================
+  # JavaScript / TypeScript: 危険なコード実行
+  # ============================================================
+
+  - rule_name: js_eval
+    regex: "\\beval\\("
+    reminder: "eval() は任意コード実行のリスクがあります。外部データやユーザー入力を渡していないか確認してください。"
+    paths: ["**/*.ts", "**/*.js", "**/*.tsx", "**/*.jsx"]
+
+  - rule_name: js_new_function
+    substrings: ["new Function("]
+    reminder: "new Function() は eval() と同等のリスクがあります。使用を避けるか入力を厳密に制限してください。"
+    paths: ["**/*.ts", "**/*.js", "**/*.tsx", "**/*.jsx"]
+
+  # ============================================================
+  # JavaScript / TypeScript: SQL インジェクション
+  # ============================================================
+
+  - rule_name: js_sql_template
+    regex: "`[^`]*(SELECT|INSERT|UPDATE|DELETE)[^`]*\\$\\{"
+    reminder: "テンプレートリテラルで SQL を組み立てるのはインジェクションのリスクがあります。プレースホルダーを使用してください。"
+    paths: ["**/*.ts", "**/*.js"]
+    exclude_paths: ["**/*.test.ts", "**/*.test.js", "**/*.spec.ts", "**/*.spec.js"]
+
+  # ============================================================
+  # Go: コマンドインジェクション
+  # ============================================================
+
+  - rule_name: go_exec_sprintf
+    regex: "exec\\.Command\\(fmt\\.Sprintf"
+    reminder: "fmt.Sprintf でコマンドを組み立てるのはインジェクションのリスクがあります。引数を exec.Command に個別に渡してください。"
+    paths: ["**/*.go"]
+
+  # ============================================================
+  # GitHub Actions: ワークフロー改ざん
+  # ============================================================
+
+  - rule_name: github_workflow_run_block
+    regex: "\\brun:\\s*\\|"
+    reminder: "GitHub Actions の複数行 run ブロックを検出。スクリプトにリポジトリ権限を悪用するコマンドや外部入力の直接展開が含まれていないか確認してください。"
+    paths: ["**/.github/workflows/**"]
+
+

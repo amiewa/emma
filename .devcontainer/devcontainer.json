@@ -1,0 +1,27 @@
+{
+    "name": "emma",
+    "image": "mcr.microsoft.com/devcontainers/go:1-1.23-bookworm",
+    "features": {
+        "ghcr.io/devcontainers/features/github-cli:1": {}
+    },
+    "containerEnv": {
+        "TZ": "Asia/Tokyo"
+    },
+    "postCreateCommand": "curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b /usr/local/bin && [ -f go.mod ] && go mod download || true",
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "golang.go"
+            ],
+            "settings": {
+                "go.lintTool": "golangci-lint",
+                "go.lintOnSave": "workspace",
+                "go.formatTool": "gofmt",
+                "editor.formatOnSave": true,
+                "[go]": {
+                    "editor.defaultFormatter": "golang.go"
+                }
+            }
+        }
+    }
+}
