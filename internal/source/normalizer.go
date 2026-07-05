@@ -35,7 +35,7 @@ func Normalize(raw string) []string {
 			continue
 		}
 		line = strings.ToLower(line)
-		if !validateDomain(line) {
+		if !ValidateDomain(line) {
 			continue
 		}
 		seen[line] = struct{}{}
@@ -49,7 +49,7 @@ func Normalize(raw string) []string {
 	return result
 }
 
-// validateDomain はドメイン形式の妥当性を検証する。
+// ValidateDomain はドメイン形式の妥当性を検証する。
 //
 // 条件:
 //   - 空文字でない
@@ -58,7 +58,7 @@ func Normalize(raw string) []string {
 //   - ドット区切りで2セグメント以上（TLD 単体は弾く）
 //   - 各ラベルが maxLabelLength 文字以下・使用可能文字は a-z/0-9/- のみ・
 //     先頭/末尾のハイフンは不可
-func validateDomain(d string) bool {
+func ValidateDomain(d string) bool {
 	if d == "" {
 		return false
 	}
