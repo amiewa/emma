@@ -1,0 +1,4 @@
+disposable.example
+mailinator.com
+tempmail.example.org
+10minutemail.example

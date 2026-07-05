@@ -1,0 +1,14 @@
+# このファイルはユーザー定義のブロックリスト例である
+# 空行・コメント・大文字・不正な行が混在する
+
+Mailinator.COM
+
+  tempmail.EXAMPLE.org
+
+# 以下は不正なドメイン（除去されるべき）
+notadomain
+user@example.com
+-badlabel.example.com
+badlabel-.example.com
+
+sub.disposable.example
