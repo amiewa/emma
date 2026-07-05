@@ -1,0 +1,37 @@
+targets:
+  - name: misskey-1
+    type: misskey
+    url: https://misskey1.example
+    token_env: MISSKEY1_TOKEN     # read:admin:meta + write:admin:meta
+    allow_removal: false
+    dry_run: false
+    manual_domains: []
+    email_required:               # Misskey 専用・任意
+      on_cron: "0 22 * * *"       # 引用符必須（YAML の boolean 誤認防止）
+      off_cron: "0 8 * * *"
+  - name: mastodon-1
+    type: mastodon
+    url: https://mastodon1.example
+    token_env: MASTODON1_TOKEN     # admin:read|write:email_domain_blocks
+
+manual_domains:                    # グローバル（全ターゲット共通）
+  - example-protected.test
+
+sources:
+  - type: url
+    url: https://raw.githubusercontent.com/chan-mai/kukulu-disposable-email-list/main/domains.txt
+  - type: url
+    url: https://raw.githubusercontent.com/disposable-email-domains/disposable-email-domains/main/disposable_email_blocklist.conf
+  - type: file
+    path: ./assets/custom-domains.txt
+
+notify:
+  events: [failing, gone, recovered, source_error, anomaly]
+  discord:
+    enabled: true
+    webhook_url_env: DISCORD_WEBHOOK_URL
+  fediverse:
+    enabled: true
+    type: misskey                  # or mastodon
+    url: https://misskey-home.example
+    token_env: NOTIFY_TOKEN        # write:notes のみ。admin と別トークン

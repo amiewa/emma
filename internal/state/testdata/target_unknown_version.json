@@ -1,0 +1,8 @@
+{
+  "schema_version": 999,
+  "initialized": true,
+  "last_applied_count": 100,
+  "consecutive_failures": 0,
+  "target_status": "ok",
+  "last_notified_status": "ok"
+}

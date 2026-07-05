@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "https://raw.githubusercontent.com/example/domains.txt": {
+      "etag": "\"abc123def\"",
+      "last_fetched_at": "2025-01-15T21:59:50+09:00",
+      "last_count": 65
+    },
+    "https://raw.githubusercontent.com/example/disposable_email_blocklist.conf": {
+      "etag": "\"789xyz\"",
+      "last_fetched_at": "2025-01-15T21:59:51+09:00",
+      "last_count": 7860
+    }
+  }
+}

@@ -1,0 +1,5 @@
+# custom domains
+#
+# emma のローカルファイルソース（sources[].type: file）用のサンプル。
+# 1行1ドメイン。# で始まる行と空行は無視される。
+example-disposable.test
