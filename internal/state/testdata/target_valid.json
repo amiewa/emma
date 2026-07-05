@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "initialized": true,
+  "last_run_at": "2025-01-15T22:00:00+09:00",
+  "last_success_at": "2025-01-15T22:00:00+09:00",
+  "last_applied_count": 7925,
+  "consecutive_failures": 0,
+  "target_status": "ok",
+  "last_notified_status": "ok",
+  "last_notified_at": "2025-01-15T22:00:05+09:00"
+}
