@@ -4,7 +4,10 @@
 // （後続ステップ）で提供される。
 package provider
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Type() が返すターゲット種別。config.yaml の targets[].type と対応する。
 const (
@@ -70,4 +73,15 @@ type ApplyResult struct {
 	Removed int // 削除した件数
 	Total   int // 適用後の最終件数
 	Skipped int // バリデーションエラー・冪等化等で skip した件数
+}
+
+// APIError は Read/Apply がターゲット API から非2xx応答を受けたことを表す。
+// 呼び出し側（scheduler）は errors.As でこれを検出し、StatusCode に応じた
+// 状態遷移（410 → gone 等）を判定する。
+type APIError struct {
+	StatusCode int
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("API エラー: status=%d", e.StatusCode)
 }

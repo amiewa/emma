@@ -1,0 +1,154 @@
+// Command emma は Misskey/Mastodon の禁止メールドメインリストを自動更新する常駐ツールである。
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/amiewa/emma/internal/config"
+	"github.com/amiewa/emma/internal/httpclient"
+	"github.com/amiewa/emma/internal/notify"
+	"github.com/amiewa/emma/internal/provider"
+	"github.com/amiewa/emma/internal/safety"
+	"github.com/amiewa/emma/internal/scheduler"
+	"github.com/amiewa/emma/internal/state"
+	"github.com/robfig/cron/v3"
+)
+
+// shutdownGrace は SIGTERM/SIGINT 受信後、実行中サイクルの完了を待つ最大時間である
+// （Docker のデフォルト stop timeout と一致。§7.3）。
+const shutdownGrace = 30 * time.Second
+
+func main() {
+	configPath := flag.String("config", "", "path to config.yaml")
+	flag.Parse()
+
+	config.SetupLogger()
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		slog.Error("config load failed", "error", err)
+		os.Exit(1)
+	}
+
+	stateDir := os.Getenv("STATE_DIR")
+	if stateDir == "" {
+		stateDir = "./state"
+	}
+	stateStore := state.NewStore(stateDir)
+
+	httpClient := httpclient.New(httpclient.EnvOptions()...)
+	// 通知は best-effort のためメインジョブ用より控えめなリトライ回数にする
+	// （internal/notify のパッケージ doc 参照）。
+	notifyClient := httpclient.New(append(httpclient.EnvOptions(), httpclient.WithMaxRetries(1))...)
+
+	providers := buildProviders(cfg, httpClient)
+	dispatcher := buildDispatcher(cfg, notifyClient)
+	anomalyCfg := safety.NewAnomalyConfig()
+
+	sched := scheduler.New(cfg, stateStore, httpClient, providers, dispatcher, anomalyCfg)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	cronRunner := cron.New()
+	if err := sched.SetupEmailRequiredCrons(cronRunner); err != nil {
+		slog.Error("email_required cronの設定に失敗しました", "error", err)
+		os.Exit(1)
+	}
+	cronRunner.Start()
+
+	schedErr, forced := runWithGracefulShutdown(ctx, sched, cronRunner, shutdownGrace)
+	if forced {
+		slog.Error("scheduler: シャットダウンが猶予時間内に完了しなかったため強制終了します", "grace", shutdownGrace)
+		os.Exit(1)
+	}
+	if schedErr != nil {
+		slog.Error("scheduler error", "error", schedErr)
+		os.Exit(1)
+	}
+
+	slog.Info("shutdown complete")
+}
+
+// scheduleRunner は *scheduler.Scheduler の Run を抽象化する（テスト用途）。
+type scheduleRunner interface {
+	Run(ctx context.Context) error
+}
+
+// cronStopper は *cron.Cron の Stop を抽象化する（テスト用途）。
+type cronStopper interface {
+	Stop() context.Context
+}
+
+// runWithGracefulShutdown は sched.Run を実行し、ctx がキャンセルされた後は
+// 実行中サイクルの完了を最大 grace 秒待つ。続けて cronRunner の停止も独立に
+// 最大 grace 秒待つ（email_required の cron ジョブが対象デッドライン
+// （既定 TARGET_DEADLINE_S=300秒）で長時間残る可能性があるため、こちらも
+// 無制限に待たず必ず打ち切る）。いずれかが grace を超過した場合 forced=true を
+// 返し、呼び出し元は強制終了すべきである。
+func runWithGracefulShutdown(ctx context.Context, sched scheduleRunner, cronRunner cronStopper, grace time.Duration) (schedErr error, forced bool) {
+	runErr := make(chan error, 1)
+	go func() { runErr <- sched.Run(ctx) }()
+
+	select {
+	case schedErr = <-runErr:
+	case <-ctx.Done():
+		select {
+		case schedErr = <-runErr:
+		case <-time.After(grace):
+			return nil, true
+		}
+	}
+
+	select {
+	case <-cronRunner.Stop().Done():
+	case <-time.After(grace):
+		return schedErr, true
+	}
+
+	return schedErr, false
+}
+
+// buildProviders は config.yaml の targets[] から Provider を構築する。
+// トークンは token_env が指す環境変数から解決する（config にトークンを直書きしない）。
+func buildProviders(cfg *config.Config, httpClient *httpclient.Client) map[string]provider.Provider {
+	providers := make(map[string]provider.Provider, len(cfg.Targets))
+	for _, t := range cfg.Targets {
+		token := os.Getenv(t.TokenEnv)
+		switch t.Type {
+		case provider.TypeMisskey:
+			providers[t.Name] = provider.NewMisskeyProvider(t.Name, t.URL, token, httpClient)
+		case provider.TypeMastodon:
+			providers[t.Name] = provider.NewMastodonProvider(t.Name, t.URL, token, httpClient)
+		}
+	}
+	return providers
+}
+
+// buildDispatcher は config.yaml の notify 設定から Dispatcher を構築する。
+// notify が未指定、または各チャンネルが enabled=false の場合はそのチャンネルを含めない
+// （Dispatcher.Dispatch は通知先0件のとき常に成功扱いを返す）。
+func buildDispatcher(cfg *config.Config, notifyClient *httpclient.Client) *notify.Dispatcher {
+	var notifiers []notify.Notifier
+
+	if cfg.Notify != nil {
+		if d := cfg.Notify.Discord; d != nil && d.Enabled {
+			notifiers = append(notifiers, notify.NewDiscordNotifier(os.Getenv(d.WebhookURLEnv), notifyClient))
+		}
+		if f := cfg.Notify.Fediverse; f != nil && f.Enabled {
+			notifiers = append(notifiers, notify.NewFediverseNotifier(f.Type, f.URL, os.Getenv(f.TokenEnv), notifyClient))
+		}
+	}
+
+	dispatcher := notify.NewDispatcher(slog.Default(), notifiers...)
+	if cfg.Notify != nil && len(cfg.Notify.Events) > 0 {
+		dispatcher.AllowEvents(cfg.Notify.Events...)
+	}
+	return dispatcher
+}

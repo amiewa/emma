@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -226,6 +227,29 @@ func TestMisskeyApply_ReadFailureAbortsBeforeAnyWrite(t *testing.T) {
 	}
 	if atomic.LoadInt32(&ts.updateMetaCount) != 0 {
 		t.Fatalf("updateMetaCount = %d, want 0（読み取り失敗時はupdate-metaを絶対に発行しない）", ts.updateMetaCount)
+	}
+}
+
+// TestMisskeyRead_410ReturnsDetectableAPIError は、admin/meta が 410 Gone を
+// 返した場合に errors.As で *APIError（StatusCode=410）として検出できることを
+// 確認する。scheduler はこれを使ってターゲットの target_status を gone へ
+// 遷移させる（IMPLEMENTATION_DESIGN.md §8）。
+func TestMisskeyRead_410ReturnsDetectableAPIError(t *testing.T) {
+	ts := &misskeyTestServer{metaStatus: http.StatusGone}
+	srv := httptest.NewServer(ts.handler())
+	defer srv.Close()
+
+	p := NewMisskeyProvider("misskey-1", srv.URL, "test-token", newTestMisskeyClient())
+	_, err := p.Read(context.Background())
+	if err == nil {
+		t.Fatalf("410 のときエラーを返すべき")
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("errors.As(err, &APIError{}) = false, want true: err=%v", err)
+	}
+	if apiErr.StatusCode != http.StatusGone {
+		t.Fatalf("StatusCode = %d, want %d", apiErr.StatusCode, http.StatusGone)
 	}
 }
 
