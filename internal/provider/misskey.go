@@ -84,7 +84,7 @@ func (p *MisskeyProvider) fetchMeta(ctx context.Context) ([]string, error) {
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("misskey: admin/meta の取得に失敗しました（%s）: status=%d", p.name, resp.StatusCode)
+		return nil, fmt.Errorf("misskey: admin/meta の取得に失敗しました（%s）: %w", p.name, &APIError{StatusCode: resp.StatusCode})
 	}
 
 	var meta misskeyMetaResponse
@@ -198,7 +198,7 @@ func (p *MisskeyProvider) updateMeta(ctx context.Context, domains []string) erro
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("misskey: update-meta の送信に失敗しました（%s）: status=%d", p.name, resp.StatusCode)
+		return fmt.Errorf("misskey: update-meta の送信に失敗しました（%s）: %w", p.name, &APIError{StatusCode: resp.StatusCode})
 	}
 	return nil
 }

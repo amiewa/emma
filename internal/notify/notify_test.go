@@ -301,3 +301,34 @@ func TestFediverseNotifier_ConcurrentNotifyCachesSelfIDOnce(t *testing.T) {
 		t.Errorf("iCalls = %d, want 1 (selfID must be resolved exactly once under concurrency)", got)
 	}
 }
+
+func TestDispatcher_AllowEventsFiltersDisallowedEventType(t *testing.T) {
+	ok := &stubNotifier{}
+	d := NewDispatcher(nil, ok).AllowEvents(EventFailing, EventGone)
+
+	if got := d.Dispatch(context.Background(), Event{TargetName: "t", EventType: EventAnomaly}); !got {
+		t.Errorf("Dispatch() = false, want true (disallowed event type is treated as nothing-to-send)")
+	}
+	if ok.calls != 0 {
+		t.Errorf("calls = %d, want 0 (notifier must not be invoked for a filtered-out event type)", ok.calls)
+	}
+
+	if got := d.Dispatch(context.Background(), Event{TargetName: "t", EventType: EventFailing}); !got {
+		t.Errorf("Dispatch() = false, want true")
+	}
+	if ok.calls != 1 {
+		t.Errorf("calls = %d, want 1 (allowed event type must reach the notifier)", ok.calls)
+	}
+}
+
+func TestDispatcher_AllowEventsWithNoArgsAllowsAll(t *testing.T) {
+	ok := &stubNotifier{}
+	d := NewDispatcher(nil, ok).AllowEvents(EventFailing).AllowEvents()
+
+	if got := d.Dispatch(context.Background(), Event{TargetName: "t", EventType: EventAnomaly}); !got {
+		t.Errorf("Dispatch() = false, want true")
+	}
+	if ok.calls != 1 {
+		t.Errorf("calls = %d, want 1 (AllowEvents() with no args must clear the filter)", ok.calls)
+	}
+}

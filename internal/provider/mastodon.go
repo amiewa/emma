@@ -100,7 +100,7 @@ func (p *MastodonProvider) fetchBlocks(ctx context.Context) ([]mastodonDomainBlo
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			drainAndClose(resp.Body)
-			return nil, fmt.Errorf("mastodon: 一覧取得に失敗しました（%s）: status=%d", p.name, resp.StatusCode)
+			return nil, fmt.Errorf("mastodon: 一覧取得に失敗しました（%s）: %w", p.name, &APIError{StatusCode: resp.StatusCode})
 		}
 
 		var blocks []mastodonDomainBlock
@@ -246,7 +246,7 @@ func (p *MastodonProvider) addDomain(ctx context.Context, domain string) (skippe
 		p.logger.Warn("mastodon: ドメイン追加をskipしました（422）", "target", p.name)
 		return true, nil
 	default:
-		return false, fmt.Errorf("mastodon: ドメイン追加に失敗しました（%s）: status=%d", p.name, resp.StatusCode)
+		return false, fmt.Errorf("mastodon: ドメイン追加に失敗しました（%s）: %w", p.name, &APIError{StatusCode: resp.StatusCode})
 	}
 }
 
@@ -271,7 +271,7 @@ func (p *MastodonProvider) removeDomain(ctx context.Context, id string) error {
 	case resp.StatusCode == http.StatusNotFound:
 		return nil
 	default:
-		return fmt.Errorf("mastodon: ドメイン削除に失敗しました（%s）: status=%d", p.name, resp.StatusCode)
+		return fmt.Errorf("mastodon: ドメイン削除に失敗しました（%s）: %w", p.name, &APIError{StatusCode: resp.StatusCode})
 	}
 }
 

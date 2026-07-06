@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -81,6 +82,30 @@ func TestMastodonRead_AuthErrorAbortsImmediately(t *testing.T) {
 	}
 	if requestCount != 1 {
 		t.Fatalf("requestCount = %d, want 1（リトライしない）", requestCount)
+	}
+}
+
+// TestMastodonRead_410ReturnsDetectableAPIError は、一覧取得が 410 Gone を
+// 返した場合に errors.As で *APIError（StatusCode=410）として検出できることを
+// 確認する。scheduler はこれを使ってターゲットの target_status を gone へ
+// 遷移させる（IMPLEMENTATION_DESIGN.md §8）。
+func TestMastodonRead_410ReturnsDetectableAPIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusGone)
+	}))
+	defer srv.Close()
+
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", newTestMastodonClient())
+	_, err := p.Read(context.Background())
+	if err == nil {
+		t.Fatalf("410 のときエラーを返すべき")
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("errors.As(err, &APIError{}) = false, want true: err=%v", err)
+	}
+	if apiErr.StatusCode != http.StatusGone {
+		t.Fatalf("StatusCode = %d, want %d", apiErr.StatusCode, http.StatusGone)
 	}
 }
 
