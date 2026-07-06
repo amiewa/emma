@@ -244,15 +244,18 @@ func (c *Client) logRetry(req *http.Request, attempt int, delay time.Duration, r
 		"reason", reason,
 	}
 	if err != nil {
-		attrs = append(attrs, "error", sanitizeError(err))
+		attrs = append(attrs, "error", SanitizeError(err))
 	}
 	c.logger.Warn("httpclient: リトライします", attrs...)
 }
 
-// sanitizeError はログ出力用にエラーメッセージから URL（パス・クエリ含む）を取り除く。
-// net/http が返すエラーは *url.Error でラップされており、その Error() は
-// リクエスト URL をそのまま埋め込むため、その場合は内側の Err のみを返す。
-func sanitizeError(err error) string {
+// SanitizeError はログ出力・エラーメッセージ用にエラー文字列から URL（パス・クエリ含む）を
+// 取り除く。net/http が返すエラー（Client.Do の接続エラーや http.NewRequestWithContext の
+// URL パースエラー）は *url.Error でラップされており、その Error() はリクエスト URL をそのまま
+// 埋め込むため、その場合は内側の Err のみを返す。webhook URL のようにパス自体に
+// シークレットを含む URL を扱う呼び出し元（internal/notify 等）は、client.Do や
+// http.NewRequest が返すエラーをログ出力・エラーラップする前に必ずこれを通すこと。
+func SanitizeError(err error) string {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		return urlErr.Err.Error()
