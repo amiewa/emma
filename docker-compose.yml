@@ -1,0 +1,26 @@
+services:
+  emma:
+    build: .
+    # image: ghcr.io/amiewa/emma:latest
+    restart: unless-stopped
+    # emma 内部のシャットダウン猶予（cmd/emma/main.go の shutdownGrace）と一致させる。
+    stop_grace_period: 30s
+    environment:
+      TZ: Asia/Tokyo
+      CONFIG_PATH: /etc/emma/config.yaml
+      STATE_DIR: /var/lib/emma/state
+      LOG_FORMAT: text
+      LOG_LEVEL: info
+      # config.yaml の targets[].token_env / notify.*.token_env / webhook_url_env
+      # が参照する名前と一致させること。値は .env（.gitignore 対象）に記述する。
+      MISSKEY1_TOKEN: ${MISSKEY1_TOKEN}
+      MASTODON1_TOKEN: ${MASTODON1_TOKEN}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
+      NOTIFY_TOKEN: ${NOTIFY_TOKEN}
+    volumes:
+      - ./config.yaml:/etc/emma/config.yaml:ro
+      - ./assets:/app/assets:ro
+      - emma-state:/var/lib/emma/state
+
+volumes:
+  emma-state:

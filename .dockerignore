@@ -1,0 +1,17 @@
+# ビルドコンテキストからシークレット・不要ファイルを除外する。
+# COPY . . で丸ごとビルドステージに取り込まれる（中間レイヤーに残り得る）ため、
+# .gitignore と同様にトークン等を含み得るファイルは明示的に除外する。
+.git/
+.env
+.env.*
+!.env.example
+config.yaml
+state/
+tasks/
+.claude/
+.agents/
+.gemini/
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+CLAUDE.local.md
