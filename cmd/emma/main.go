@@ -10,6 +10,10 @@ import (
 	"syscall"
 	"time"
 
+	// distroless イメージには /usr/share/zoneinfo が無いため、TZ 環境変数
+	// （例: Asia/Tokyo）を解決できるようタイムゾーンデータをバイナリに埋め込む。
+	_ "time/tzdata"
+
 	"github.com/amiewa/emma/internal/config"
 	"github.com/amiewa/emma/internal/httpclient"
 	"github.com/amiewa/emma/internal/notify"
@@ -87,32 +91,47 @@ type cronStopper interface {
 }
 
 // runWithGracefulShutdown は sched.Run を実行し、ctx がキャンセルされた後は
-// 実行中サイクルの完了を最大 grace 秒待つ。続けて cronRunner の停止も独立に
-// 最大 grace 秒待つ（email_required の cron ジョブが対象デッドライン
-// （既定 TARGET_DEADLINE_S=300秒）で長時間残る可能性があるため、こちらも
-// 無制限に待たず必ず打ち切る）。いずれかが grace を超過した場合 forced=true を
-// 返し、呼び出し元は強制終了すべきである。
+// 実行中サイクルの完了と cronRunner の停止（email_required の cron ジョブは
+// 対象デッドライン、既定 TARGET_DEADLINE_S=300秒、を持つため長時間残る可能性が
+// ある）を*並行して*単一の grace 予算内で待つ。逐次に待つと最悪 2*grace かかり、
+// Docker の stop_grace_period（既定 grace と一致させる想定）を超過して SIGKILL
+// されるおそれがあるため、必ず単一の grace でバウンドする。超過した場合 forced=true
+// を返し、呼び出し元は強制終了すべきである。
 func runWithGracefulShutdown(ctx context.Context, sched scheduleRunner, cronRunner cronStopper, grace time.Duration) (schedErr error, forced bool) {
 	runErr := make(chan error, 1)
 	go func() { runErr <- sched.Run(ctx) }()
 
 	select {
 	case schedErr = <-runErr:
+		// ctx キャンセルなしで Run が終了（現状の実装では発生しない想定だが将来のため）。
+		return waitCronStop(cronRunner, grace, schedErr)
 	case <-ctx.Done():
-		select {
-		case schedErr = <-runErr:
-		case <-time.After(grace):
-			return nil, true
-		}
 	}
 
+	timeout := time.After(grace)
+	cronDone := cronRunner.Stop().Done()
+	schedDone, cronStopped := false, false
+	for !schedDone || !cronStopped {
+		select {
+		case schedErr = <-runErr:
+			schedDone = true
+		case <-cronDone:
+			cronStopped = true
+		case <-timeout:
+			return schedErr, true
+		}
+	}
+	return schedErr, false
+}
+
+// waitCronStop は cronRunner の停止のみを最大 grace 秒待つ。
+func waitCronStop(cronRunner cronStopper, grace time.Duration, schedErr error) (error, bool) {
 	select {
 	case <-cronRunner.Stop().Done():
+		return schedErr, false
 	case <-time.After(grace):
 		return schedErr, true
 	}
-
-	return schedErr, false
 }
 
 // buildProviders は config.yaml の targets[] から Provider を構築する。
