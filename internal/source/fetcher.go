@@ -19,21 +19,21 @@ import (
 
 // fetchResult は単一ソースの取得結果である。
 type fetchResult struct {
-	Body        string
-	ETag        string // type=url かつ 200 のときのみ意味を持つ。file/304 では空。
-	NotModified bool   // type=url かつ 304 のときのみ true。
+	Body string
+	ETag string // type=url のときのみ意味を持つ（情報用途。次回送信はしない）。
 }
 
 // fetchOne は1つのソース（HTTP または ローカルファイル）を取得する。
-// type=url の場合、prevETag が空でなければ If-None-Match ヘッダを付与する。
-// 304 が返った場合は NotModified=true とし、Body は空のまま返す
-// （寄与ゼロ。前回のドメインリストは state に保存していないため再利用しない）。
-func fetchOne(ctx context.Context, client *httpclient.Client, src config.Source, prevETag string) (*fetchResult, error) {
+// type=url の場合、常に無条件 GET で全件取得する（If-None-Match は送らない）。
+// ドメインリスト本体を state に保存しない設計のため、条件付き GET で 304 を
+// 受けてしまうと当該ソースの寄与がゼロになり、統合結果が崩壊してしまう
+// （実運用で misskey の急変ガードが誤発火する原因になった）。
+func fetchOne(ctx context.Context, client *httpclient.Client, src config.Source) (*fetchResult, error) {
 	switch src.Type {
 	case "file":
 		return fetchFile(src.Path)
 	case "url":
-		return fetchURL(ctx, client, src.URL, prevETag)
+		return fetchURL(ctx, client, src.URL)
 	default:
 		return nil, fmt.Errorf("未対応のソース種別です: %q", src.Type)
 	}
@@ -47,13 +47,10 @@ func fetchFile(path string) (*fetchResult, error) {
 	return &fetchResult{Body: string(data)}, nil
 }
 
-func fetchURL(ctx context.Context, client *httpclient.Client, url, prevETag string) (*fetchResult, error) {
+func fetchURL(ctx context.Context, client *httpclient.Client, url string) (*fetchResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("リクエストの作成に失敗しました（%s）: %w", url, err)
-	}
-	if prevETag != "" {
-		req.Header.Set("If-None-Match", prevETag)
 	}
 
 	resp, err := client.Do(req)
@@ -64,10 +61,6 @@ func fetchURL(ctx context.Context, client *httpclient.Client, url, prevETag stri
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
-
-	if resp.StatusCode == http.StatusNotModified {
-		return &fetchResult{NotModified: true}, nil
-	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTPソースの取得に失敗しました（%s）: status=%d", url, resp.StatusCode)
