@@ -73,6 +73,13 @@ type ApplyResult struct {
 	Removed int // 削除した件数
 	Total   int // 適用後の最終件数
 	Skipped int // バリデーションエラー・冪等化等で skip した件数
+
+	// Incomplete が true のとき、Apply は err=nil で成功扱いを返しているが、
+	// レート制限や1サイクルあたりの上限により Domains 全体をまだ反映しきれて
+	// いない（残りは次サイクルへ持ち越される）。呼び出し側はこれを失敗として
+	// 扱ってはならない（target_status を failing にしない）が、ログや通知で
+	// 区別してよい。
+	Incomplete bool
 }
 
 // APIError は Read/Apply がターゲット API から非2xx応答を受けたことを表す。

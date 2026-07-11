@@ -96,6 +96,12 @@ notify:
 
 `allow_removal` / `dry_run` はターゲット単位で env のグローバル既定を上書きできる（未指定時はグローバル既定に従う）。
 
+`dry_run: true`（またはグローバル `DRY_RUN=true`）のターゲットは実際の書き込みを行わない。この状態は
+`target_status: ok` かつ `last_applied_count: 0`（初回以降も変化しない）という、一見健全に見える
+state になるため気づきにくい。emma は起動時に dry-run で動作するターゲット名を1行の Warn ログ
+（`scheduler: dry-runで動作するターゲットがあります`）で出力するので、本番環境では起動ログに
+意図しないターゲットが含まれていないか必ず確認すること。
+
 ### 3. 環境変数
 
 トークン・webhook URL は `config.yaml` に直書きせず、必ず環境変数（`.env` 等）で渡す。一覧は `.env.example` を参照。主なもの:
@@ -111,8 +117,33 @@ notify:
 | `HTTP_TIMEOUT_S` / `TARGET_DEADLINE_S` | `30` / `300` | リクエストタイムアウト・ターゲット単位デッドライン |
 | `FAIL_NOTIFY_THRESHOLD` | `3` | 連続失敗の通知閾値 |
 | `ANOMALY_DECREASE_PCT` / `ANOMALY_INCREASE_PCT` / `ANOMALY_MIN_COUNT` | `20` / `50` / `100` | 急変ガード閾値 |
+| `MASTODON_MAX_ADDS_PER_RUN` | `250` | Mastodon: 1サイクルあたりの新規追加件数上限（レート制限対策。§3.1参照） |
 | `DISCORD_WEBHOOK_URL` / `NOTIFY_TOKEN` | — | 通知チャンネル（`notify.*.enabled=true` のとき必須） |
 | 各ターゲットの `*_TOKEN` | — | `targets[].token_env` が指す admin トークン |
+
+#### 3.1. Mastodon の初回バックフィルとレート制限
+
+Mastodon の禁止メールドメイン追加は 1 ドメイン = 1 POST であり、Mastodon 側の
+Rack::Attack スロットル（既定で概ね 300 req / 5 分）に阻まれる。ソースが
+数千件規模の場合、1 サイクルでは全件を反映しきれない。
+
+emma は `MASTODON_MAX_ADDS_PER_RUN`（既定 250 件）を上限に追加を行い、上限到達
+または実際に 429 を受けた時点でそのサイクルを打ち切る。この打ち切りは
+**失敗（failing）として扱われない** — `target_status` は `ok` のまま維持され、
+`last_applied_count` にはそのサイクルまでの進捗が保存される。ログには
+「レート制限/上限のため一部のみ適用しました（次サイクルで継続）」という
+Warn が出力される。残りは次サイクル以降で継続され、複数サイクルをかけて
+ソースの全件に収束する。なお、追加がこの打ち切りで中断したサイクルでは
+削除（`allow_removal: true` の場合の delist 反映）も行われない。バックフィルが
+長引く間は削除系の反映も同様に遅延する点に留意すること。
+
+初回バックフィル（新規ターゲット追加時・ソースを大幅に増やした時など）を
+早く収束させたい場合は、収束するまでの間だけ `UPDATE_INTERVAL_HOURS` を
+短く（例: `1`）設定し、`state/<target>.json` の `last_applied_count` が
+ソース件数に近づいたら既定値（`24`）に戻すこと。バックフィル中は毎サイクル
+「増加」急変ガード（`anomaly` イベント）が Warn 通知を出し得る（前回件数が
+desired 件数より大幅に少ないため）。通知が過多な場合は `notify.events` から
+`anomaly` を一時的に外してよい。
 
 ### 4. 起動
 

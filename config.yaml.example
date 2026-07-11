@@ -4,7 +4,10 @@ targets:
     url: https://misskey1.example
     token_env: MISSKEY1_TOKEN     # read:admin:meta + write:admin:meta
     allow_removal: false
-    dry_run: false
+    dry_run: false                  # true にすると書き込みが恒久的にスキップされ続ける
+                                     # （target_status は ok のまま、last_applied_count は 0 で
+                                     # 変化しない）。起動時ログの "dry-runで動作するターゲット"
+                                     # 警告が出ていないか必ず確認すること。
     manual_domains: []
     email_required:               # Misskey 専用・任意
       on_cron: "0 22 * * *"       # 引用符必須（YAML の boolean 誤認防止）

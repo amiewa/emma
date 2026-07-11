@@ -31,6 +31,7 @@ type Client struct {
 	factor     float64
 	maxDelay   time.Duration // §5.2 の cap（既定 30s）
 	logger     *slog.Logger
+	retry429   bool // 429をリトライ対象に含めるか（既定 true）
 }
 
 // Option は Client の設定を変更する関数である。
@@ -71,6 +72,21 @@ func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) { c.httpClient = hc }
 }
 
+// WithRetry429 は 429 (Too Many Requests) をこのクライアントのリトライ対象に
+// 含めるかどうかを設定する（既定 true）。
+//
+// 429 リトライは Retry-After ヘッダを尊重し、最大 maxRetryAfter（5分）×
+// maxRetries 回まで待ち得る。呼び出し側が429を独自のロジック（例:
+// サイクルを跨いだ予算制御・バックオフ）で処理する場合、このクライアント層の
+// 待機と呼び出し側のタイムアウト（例: ターゲット単位のデッドライン）が競合し、
+// 待機中にデッドライン超過で context error になってしまうと、429という
+// 事実そのものが呼び出し側から見えなくなる（通常のエラーと区別できず、
+// 致命エラー扱いされてしまう）おそれがある。false を指定すると429は即座に
+// （リトライせず）呼び出し側へ返され、この競合を避けられる。
+func WithRetry429(enabled bool) Option {
+	return func(c *Client) { c.retry429 = enabled }
+}
+
 // New は既定値に opts を適用した Client を返す。
 func New(opts ...Option) *Client {
 	c := &Client{
@@ -80,6 +96,7 @@ func New(opts ...Option) *Client {
 		factor:     defaultFactor,
 		maxDelay:   defaultMaxDelay,
 		logger:     slog.Default(),
+		retry429:   true,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -124,17 +141,18 @@ func envInt(key string) (int, bool) {
 }
 
 // retryableStatus はステータスコード単体でリトライ対象かどうかを判定する。
-// リトライ対象: 429, 500, 502, 503, 504。
+// リトライ対象: 429（c.retry429 が true の場合のみ）, 500, 502, 503, 504。
 // リトライ不可: 401, 403, 400, 422, 404, 410 やその他 2xx/3xx を含む全て（そのまま返す）。
 // 404 の冪等化・410 の恒久消滅・継続 500 のエスカレーションといった業務的判断は
 // Provider 層（呼び出し側）の責務であり、ここでは行わない。
-func retryableStatus(code int) bool {
+func (c *Client) retryableStatus(code int) bool {
 	switch code {
-	case http.StatusTooManyRequests, // 429
-		http.StatusInternalServerError, // 500
-		http.StatusBadGateway,          // 502
-		http.StatusServiceUnavailable,  // 503
-		http.StatusGatewayTimeout:      // 504
+	case http.StatusTooManyRequests: // 429
+		return c.retry429
+	case http.StatusInternalServerError, // 500
+		http.StatusBadGateway,         // 502
+		http.StatusServiceUnavailable, // 503
+		http.StatusGatewayTimeout:     // 504
 		return true
 	default:
 		return false
@@ -171,7 +189,7 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 			continue
 		}
 
-		if !retryableStatus(resp.StatusCode) {
+		if !c.retryableStatus(resp.StatusCode) {
 			return resp, nil
 		}
 

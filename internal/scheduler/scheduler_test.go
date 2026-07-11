@@ -1,9 +1,12 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -147,6 +150,40 @@ func newTestScheduler(t *testing.T, cfg *config.Config, providers map[string]pro
 	anomalyCfg := &safety.AnomalyConfig{DecreasePct: 20, IncreasePct: 50, MinCount: 100}
 	return New(cfg, stateStore, httpClient, providers, dispatcher, anomalyCfg,
 		WithTargetDeadline(5*time.Second))
+}
+
+// TestRun_LogsDryRunTargetsAtStartup は、起動時（Run 冒頭）に dry-run 解決される
+// ターゲットが1行のWarnログとして明示されることを確認する再発防止テスト。
+// 本番障害では Misskey ターゲットが気づかれないまま dry-run に解決されており、
+// 書き込みが恒久的にスキップされ続けていた。
+func TestRun_LogsDryRunTargetsAtStartup(t *testing.T) {
+	src := writeSourceFile(t, "example.com")
+	dryRun := true
+	cfg := &config.Config{
+		Targets: []config.Target{{Name: "t1", Type: provider.TypeMisskey, URL: "https://t1.example.test", TokenEnv: "T1_TOKEN", DryRun: &dryRun}},
+		Sources: []config.Source{{Type: "file", Path: src}},
+	}
+	prov := &stubProvider{name: "t1", typ: provider.TypeMisskey, readResult: []string{"example.com"}}
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	stateStore := state.NewStore(t.TempDir())
+	httpClient := httpclient.New(httpclient.WithMaxRetries(0))
+	dispatcher := notify.NewDispatcher(nil)
+	anomalyCfg := &safety.AnomalyConfig{DecreasePct: 20, IncreasePct: 50, MinCount: 100}
+	s := New(cfg, stateStore, httpClient, map[string]provider.Provider{"t1": prov}, dispatcher, anomalyCfg,
+		WithTargetDeadline(5*time.Second), WithLogger(logger))
+	s.interval = 10 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := s.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	if !strings.Contains(buf.String(), "dry-run") || !strings.Contains(buf.String(), "t1") {
+		t.Errorf("expected a startup warning naming the dry-run target t1, got log=%q", buf.String())
+	}
 }
 
 func TestRun_ExecutesImmediatelyThenTicks(t *testing.T) {
@@ -542,6 +579,51 @@ func TestProcessTarget_NonDryRunRecoversFromFailingWithRealWrite(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected a %q notification, got events=%v", notify.EventRecovered, spy.eventTypes())
+	}
+}
+
+// TestProcessTarget_IncompleteApplyStaysOKAndPersistsProgress は、Apply が
+// レート制限等で一部のみ適用（Incomplete=true, err=nil）を返した場合に、
+// failing へ遷移させず ok のまま維持し、LastAppliedCount にはその時点までの
+// 進捗（Total）を保存することを確認する再発防止テスト。Mastodon のように
+// 1件ずつ書き込む Provider は、レート制限が続く限り全件反映に複数サイクル
+// かかるため、途中経過を failing 扱いにしてはならない
+// （本番障害: cm.mieux.cc が429で毎回 failing に落ちていた）。
+func TestProcessTarget_IncompleteApplyStaysOKAndPersistsProgress(t *testing.T) {
+	src := writeSourceFile(t, "example.com")
+	cfg := testConfig(src, "t1")
+	prov := &stubProvider{
+		name: "t1", typ: provider.TypeMastodon,
+		readResult:  []string{"example.com"},
+		applyResult: &provider.ApplyResult{Added: 250, Total: 250, Incomplete: true},
+	}
+	spy := &spyNotifier{}
+	s := newTestScheduler(t, cfg, map[string]provider.Provider{"t1": prov}, spy)
+
+	// 初回ドライランで Initialized=true にする。
+	s.runCycle(context.Background())
+
+	// 実際の（非dry-run）サイクルで、レート制限により一部のみ適用される。
+	s.runCycle(context.Background())
+
+	got, err := s.stateStore.LoadTarget("t1")
+	if err != nil {
+		t.Fatalf("LoadTarget() error = %v", err)
+	}
+	if got.TargetStatus != state.TargetStatusOK {
+		t.Errorf("TargetStatus = %q, want %q (partial success must not be treated as failing)", got.TargetStatus, state.TargetStatusOK)
+	}
+	if got.ConsecutiveFailures != 0 {
+		t.Errorf("ConsecutiveFailures = %d, want 0", got.ConsecutiveFailures)
+	}
+	if got.LastAppliedCount != 250 {
+		t.Errorf("LastAppliedCount = %d, want 250 (progress so far must be persisted)", got.LastAppliedCount)
+	}
+
+	for _, ev := range spy.eventTypes() {
+		if ev == notify.EventFailing {
+			t.Errorf("unexpected %q notification for a partial success: events=%v", notify.EventFailing, spy.eventTypes())
+		}
 	}
 }
 
