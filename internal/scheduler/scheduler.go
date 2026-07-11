@@ -101,6 +101,8 @@ func New(
 // （猶予時間の強制打ち切りは呼び出し側 cmd/emma/main.go の責務）。
 // 前回サイクルが実行中の場合、tick はスキップされる（重複実行防止）。
 func (s *Scheduler) Run(ctx context.Context) error {
+	s.logDryRunTargets()
+
 	s.running.Store(true)
 	s.runCycle(ctx)
 	s.running.Store(false)
@@ -121,6 +123,22 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			s.runCycle(ctx)
 			s.running.Store(false)
 		}
+	}
+}
+
+// logDryRunTargets は起動時に dry-run で動作するターゲット（per-target
+// dry_run または global DRY_RUN による解決結果）を1行で警告出力する。
+// dry-run は「意図した設定」であることも多いが、本番運用で気づかず放置される
+// と書き込みが恒久的にスキップされ続けるため、起動のたびに明示する。
+func (s *Scheduler) logDryRunTargets() {
+	var names []string
+	for _, t := range s.cfg.Targets {
+		if t.ResolvedDryRun(s.globalDryRun) {
+			names = append(names, t.Name)
+		}
+	}
+	if len(names) > 0 {
+		s.logger.Warn("scheduler: dry-runで動作するターゲットがあります（書き込みは行われません）", "targets", names)
 	}
 }
 
@@ -238,7 +256,7 @@ func (s *Scheduler) processTarget(ctx context.Context, target config.Target, fet
 	st.TargetStatus = state.TargetStatusOK
 
 	if dryRun {
-		logger.Info("scheduler: dry-runのため書き込みは行っていません",
+		logger.Warn("scheduler: dry-runのため書き込みは行っていません",
 			"would_add", result.Added, "would_remove", result.Removed, "would_total", result.Total)
 		if err := s.stateStore.SaveTarget(target.Name, st); err != nil {
 			logger.Error("scheduler: 状態保存に失敗しました", "error", err)
@@ -254,8 +272,16 @@ func (s *Scheduler) processTarget(ctx context.Context, target config.Target, fet
 		logger.Error("scheduler: 状態保存に失敗しました", "error", err)
 	}
 
-	logger.Info("scheduler: 適用しました",
-		"added", result.Added, "removed", result.Removed, "skipped", result.Skipped, "total", result.Total)
+	if result.Incomplete {
+		// レート制限や1サイクルあたりの上限で全件は反映しきれなかったが、
+		// ここまでの分は正常に書き込めている。failing 扱いにはせず、
+		// 次サイクルで残りが継続処理されることをログで明示する。
+		logger.Warn("scheduler: 一部のみ適用しました（レート制限等。次サイクルで継続。failing扱いにはしません）",
+			"added", result.Added, "removed", result.Removed, "skipped", result.Skipped, "total", result.Total)
+	} else {
+		logger.Info("scheduler: 適用しました",
+			"added", result.Added, "removed", result.Removed, "skipped", result.Skipped, "total", result.Total)
+	}
 	s.checkAndNotify(ctx, target.Name, st)
 }
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/amiewa/emma/internal/httpclient"
 )
@@ -112,13 +113,15 @@ func TestMastodonRead_410ReturnsDetectableAPIError(t *testing.T) {
 // mastodonTestServer は Apply のテスト用に、ID採番付きの簡易な
 // email_domain_blocks API をエミュレートする。
 type mastodonTestServer struct {
-	blocks        map[string]string // domain -> id
-	nextID        int
-	postCount     int32
-	deleteCount   int32
-	getCount      int32
-	postFail422   map[string]bool // このドメインへのPOSTは422を返す
-	deleteFail404 map[string]bool // このIDへのDELETEは404を返す（既に無い想定）
+	blocks           map[string]string // domain -> id
+	nextID           int
+	postCount        int32
+	deleteCount      int32
+	getCount         int32
+	postFail422      map[string]bool // このドメインへのPOSTは422を返す
+	deleteFail404    map[string]bool // このIDへのDELETEは404を返す（既に無い想定）
+	rateLimitEnabled bool            // trueのとき、POSTがrateLimitAfter回を超えたら429を返す
+	rateLimitAfter   int32           // rateLimitEnabled時、この回数のPOSTまでは成功させる
 }
 
 func newMastodonTestServer(initial map[string]string) *mastodonTestServer {
@@ -142,7 +145,11 @@ func (s *mastodonTestServer) handler() http.HandlerFunc {
 			_ = json.NewEncoder(w).Encode(blocks)
 
 		case r.Method == http.MethodPost:
-			atomic.AddInt32(&s.postCount, 1)
+			n := atomic.AddInt32(&s.postCount, 1)
+			if s.rateLimitEnabled && n > s.rateLimitAfter {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
 			var body struct {
 				Domain string `json:"domain"`
 			}
@@ -480,6 +487,190 @@ func TestMastodonApply_DryRunDoesNotWrite(t *testing.T) {
 	}
 	if result.Removed != 1 {
 		t.Fatalf("Removed(想定) = %d, want 1", result.Removed)
+	}
+}
+
+// TestMastodonApply_RateLimitReturnsPartialSuccessNotError は、追加の途中で
+// 429（レート制限）を受けた場合に、Apply がエラーではなく err=nil かつ
+// Incomplete=true の部分成功として返すことを確認する再発防止テスト。
+// 本番障害では Mastodon の Rack::Attack スロットル（約300req/5分）に阻まれ、
+// 429 を致命エラー扱いにしていたため、成功済みの追加分まで捨てて failing に
+// 落ちていた（cm.mieux.cc）。
+func TestMastodonApply_RateLimitReturnsPartialSuccessNotError(t *testing.T) {
+	ts := newMastodonTestServer(map[string]string{})
+	ts.rateLimitEnabled = true
+	ts.rateLimitAfter = 2 // 3件目のPOSTから429を返す
+	srv := httptest.NewServer(ts.handler())
+	defer srv.Close()
+
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", newTestMastodonClient())
+	result, err := p.Apply(context.Background(), ApplyParams{
+		Domains: []string{"a.example", "b.example", "c.example", "d.example", "e.example"},
+	})
+	if err != nil {
+		t.Fatalf("429は部分成功として扱うべき（エラーにしない）: %v", err)
+	}
+	if !result.Incomplete {
+		t.Fatalf("Incomplete = false, want true")
+	}
+	if result.Added != 2 {
+		t.Fatalf("Added = %d, want 2（2件目までは成功、3件目の429で中断）", result.Added)
+	}
+	if result.Total != 2 {
+		t.Fatalf("Total = %d, want 2", result.Total)
+	}
+}
+
+// TestMastodonApply_MaxAddsPerRunBudgetStopsBeforeRateLimit は、実際に429を
+// 受ける前でも WithMastodonMaxAddsPerRun の上限に達したら追加を打ち切り、
+// 部分成功として返すことを確認する。
+func TestMastodonApply_MaxAddsPerRunBudgetStopsBeforeRateLimit(t *testing.T) {
+	ts := newMastodonTestServer(map[string]string{})
+	srv := httptest.NewServer(ts.handler())
+	defer srv.Close()
+
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", newTestMastodonClient(),
+		WithMastodonMaxAddsPerRun(2))
+	result, err := p.Apply(context.Background(), ApplyParams{
+		Domains: []string{"a.example", "b.example", "c.example", "d.example", "e.example"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !result.Incomplete {
+		t.Fatalf("Incomplete = false, want true")
+	}
+	if result.Added != 2 {
+		t.Fatalf("Added = %d, want 2（上限で打ち切り）", result.Added)
+	}
+	if got := atomic.LoadInt32(&ts.postCount); got != 2 {
+		t.Fatalf("postCount = %d, want 2（上限を超えてPOSTしない）", got)
+	}
+}
+
+// TestMastodonApply_IncompleteAddSkipsRemovalThisRun は、追加がレート制限で
+// 中断したサイクルでは削除を一切試行しないことを確認する。追加漏れが残る
+// 状態で削除まで行うと、整合性の判断がさらに複雑になるため。
+func TestMastodonApply_IncompleteAddSkipsRemovalThisRun(t *testing.T) {
+	ts := newMastodonTestServer(map[string]string{"remove.example": "1"})
+	ts.rateLimitEnabled = true
+	ts.rateLimitAfter = 0 // 1件目から429
+	srv := httptest.NewServer(ts.handler())
+	defer srv.Close()
+
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", newTestMastodonClient())
+	result, err := p.Apply(context.Background(), ApplyParams{
+		Domains:      []string{"new.example"},
+		AllowRemoval: true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !result.Incomplete {
+		t.Fatalf("Incomplete = false, want true")
+	}
+	if got := atomic.LoadInt32(&ts.deleteCount); got != 0 {
+		t.Fatalf("deleteCount = %d, want 0（追加が中断したサイクルでは削除しない）", got)
+	}
+}
+
+// TestMastodonApply_RateLimitWithProductionLikeClientDoesNotBlockOnRetry は、
+// 本番相当の設定（RETRY_MAX既定に近い3回・WithRetry429(false)）のクライアントを
+// 使っても、429を受けた瞬間に（httpclient層でリトライして長時間待つことなく）
+// 即座に部分成功として返ることを確認する再発防止テスト。
+//
+// もし呼び出し側の httpclient.Client が429をリトライする設定のまま渡された
+// 場合、Retry-After（本テストでは長めの値）を尊重した待機がターゲット単位の
+// デッドラインを超過し、429という事実ではなく context error が addDomain に
+// 渡ってしまう（＝本番障害の再発経路）。cmd/emma/main.go の buildProviders が
+// Mastodon 用に WithRetry429(false) のクライアントを渡すことで防いでいる
+// （このテストはその前提が Provider 側の挙動として正しく機能することを検証する）。
+func TestMastodonApply_RateLimitWithProductionLikeClientDoesNotBlockOnRetry(t *testing.T) {
+	ts := newMastodonTestServer(map[string]string{})
+	ts.rateLimitEnabled = true
+	ts.rateLimitAfter = 1 // 2件目のPOSTから429
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.Header().Set("Retry-After", "300") // リトライされれば長時間待たされるはずの値
+		}
+		ts.handler()(w, r)
+	}))
+	defer srv.Close()
+
+	client := httpclient.New(httpclient.WithMaxRetries(3), httpclient.WithRetry429(false))
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", client)
+
+	start := time.Now()
+	result, err := p.Apply(context.Background(), ApplyParams{
+		Domains: []string{"a.example", "b.example", "c.example"},
+	})
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("429は部分成功として扱うべき（エラーにしない）: %v", err)
+	}
+	if !result.Incomplete {
+		t.Fatalf("Incomplete = false, want true")
+	}
+	if result.Added != 1 {
+		t.Fatalf("Added = %d, want 1（1件目は成功、2件目の429で中断）", result.Added)
+	}
+	if got := atomic.LoadInt32(&ts.postCount); got != 2 {
+		t.Fatalf("postCount = %d, want 2（429をhttpclient層でリトライしない）", got)
+	}
+	if elapsed >= 1*time.Second {
+		t.Fatalf("elapsed = %v, want well under 1s（Retry-Afterによる待機が発生していない）", elapsed)
+	}
+}
+
+// TestMastodonApply_RateLimitDuringRemovalReturnsPartialRemovedCount は、
+// 追加フェーズは完了したが削除フェーズの途中で429を受けたケースで、
+// removeDomain の rateLimited 分岐に実際に到達し、Removed の部分カウントと
+// Total 計算が正しいことを確認する。
+func TestMastodonApply_RateLimitDuringRemovalReturnsPartialRemovedCount(t *testing.T) {
+	ts := newMastodonTestServer(map[string]string{
+		"remove-a.example": "1",
+		"remove-b.example": "2",
+	})
+	// mastodonTestServer.rateLimitAfter はPOST専用のため、DELETE側は個別の
+	// ハンドラで2件目から429を返す（追加対象は空にし、削除のみを検証する）。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			n := atomic.AddInt32(&ts.deleteCount, 1)
+			if n > 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			id := r.URL.Path[len("/api/v1/admin/email_domain_blocks/"):]
+			for d, existingID := range ts.blocks {
+				if existingID == id {
+					delete(ts.blocks, d)
+					break
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		ts.handler()(w, r)
+	}))
+	defer srv.Close()
+
+	p := NewMastodonProvider("mastodon-1", srv.URL, "test-token", newTestMastodonClient())
+	result, err := p.Apply(context.Background(), ApplyParams{
+		Domains:      []string{},
+		AllowRemoval: true,
+	})
+	if err != nil {
+		t.Fatalf("429は部分成功として扱うべき（エラーにしない）: %v", err)
+	}
+	if !result.Incomplete {
+		t.Fatalf("Incomplete = false, want true")
+	}
+	if result.Removed != 1 {
+		t.Fatalf("Removed = %d, want 1（1件目は成功、2件目の429で中断）", result.Removed)
+	}
+	if result.Total != 1 {
+		t.Fatalf("Total = %d, want 1（2件中1件のみ削除できた状態）", result.Total)
 	}
 }
 

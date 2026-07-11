@@ -162,6 +162,47 @@ func TestDo_429WithoutRetryAfterUsesBackoff(t *testing.T) {
 	}
 }
 
+// TestDo_WithRetry429FalseReturnsImmediatelyWithoutRetrying は、
+// WithRetry429(false) を指定した場合に429を一切リトライせず、1回目のレスポンスを
+// そのまま（エラーにせず）即座に返すことを確認する再発防止テスト。
+//
+// 429を（Retry-After尊重・最大5分の待機付きで）リトライする既定挙動のままだと、
+// 呼び出し側が独自のレート制限バックオフ戦略（例: emma の Mastodon provider の
+// サイクルを跨いだ予算制御）を持つ場合に、リトライ待機中に呼び出し側の
+// コンテキストデッドラインを超過し、429という事実そのものが context error に
+// すり替わって呼び出し側から見えなくなるおそれがある。WithRetry429(false) は
+// これを避けるための明示的なオプトアウトである。
+func TestDo_WithRetry429FalseReturnsImmediatelyWithoutRetrying(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "300") // リトライされれば長時間待たされるはずの値
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	c := New(testOpts(WithMaxRetries(3), WithRetry429(false))...)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+
+	start := time.Now()
+	resp, err := c.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("StatusCode = %d, want 429", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("calls = %d, want 1（429をリトライしない）", got)
+	}
+	if elapsed >= 1*time.Second {
+		t.Errorf("elapsed = %v, want well under 1s（Retry-Afterを無視して即座に返す）", elapsed)
+	}
+}
+
 func TestDo_RetryAfterZero_RetriesImmediatelyWithoutBackoff(t *testing.T) {
 	var calls int32
 	var firstCallAt time.Time
