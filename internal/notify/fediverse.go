@@ -20,8 +20,9 @@ type FediverseNotifier struct {
 	token        string
 	client       *httpclient.Client
 
-	mu     sync.Mutex
-	selfID string // 初回に自動取得してキャッシュ
+	mu           sync.Mutex
+	selfID       string // 初回に自動取得してキャッシュ（misskey: user id / mastodon: acct）
+	selfUsername string // misskey のみ使用。self-mention 用の username（初回に自動取得してキャッシュ）
 }
 
 // NewFediverseNotifier は instanceType（"misskey" or "mastodon"）のインスタンス
@@ -48,16 +49,19 @@ func (n *FediverseNotifier) Notify(ctx context.Context, ev Event) error {
 }
 
 func (n *FediverseNotifier) notifyMisskey(ctx context.Context, ev Event) error {
-	selfID, err := n.misskeySelfID(ctx)
+	self, err := n.misskeySelf(ctx)
 	if err != nil {
 		return err
 	}
 
+	// specified（自分宛DM）でも本文に self-mention が無いと Misskey の通知が
+	// 発火しない（Mastodon の @acct 付与と対称にする。実運用で通知が届かない
+	// 不具合の原因だった）。
 	reqBody, err := json.Marshal(map[string]any{
 		"i":              n.token,
-		"text":           formatMessage(ev),
+		"text":           "@" + self.username + " " + formatMessage(ev),
 		"visibility":     "specified",
-		"visibleUserIds": []string{selfID},
+		"visibleUserIds": []string{self.id},
 	})
 	if err != nil {
 		return fmt.Errorf("notify(fediverse/misskey): リクエストボディの作成に失敗しました: %w", err)
@@ -75,42 +79,54 @@ func (n *FediverseNotifier) notifyMisskey(ctx context.Context, ev Event) error {
 	return nil
 }
 
-// misskeySelfID は自分の user id を取得する。初回のみ POST /api/i を呼び、以降はキャッシュを使う。
-func (n *FediverseNotifier) misskeySelfID(ctx context.Context) (string, error) {
+// misskeySelfInfo は自分の user id / username を保持する。
+type misskeySelfInfo struct {
+	id       string
+	username string
+}
+
+// misskeySelf は自分の user id と username を取得する。初回のみ POST /api/i を呼び、
+// 以降はキャッシュを使う。username は self-mention によって通知を発火させるために使う。
+func (n *FediverseNotifier) misskeySelf(ctx context.Context) (misskeySelfInfo, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if n.selfID != "" {
-		return n.selfID, nil
+	if n.selfID != "" && n.selfUsername != "" {
+		return misskeySelfInfo{id: n.selfID, username: n.selfUsername}, nil
 	}
 
 	reqBody, err := json.Marshal(map[string]string{"i": n.token})
 	if err != nil {
-		return "", fmt.Errorf("notify(fediverse/misskey): リクエストボディの作成に失敗しました: %w", err)
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): リクエストボディの作成に失敗しました: %w", err)
 	}
 
 	resp, err := n.post(ctx, "/api/i", reqBody, false)
 	if err != nil {
-		return "", fmt.Errorf("notify(fediverse/misskey): 自分のuser id取得に失敗しました: %s", httpclient.SanitizeError(err))
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): 自分のuser id取得に失敗しました: %s", httpclient.SanitizeError(err))
 	}
 	defer drainAndClose(resp.Body)
 
 	if !isSuccess(resp.StatusCode) {
-		return "", fmt.Errorf("notify(fediverse/misskey): 自分のuser id取得に失敗しました: status=%d", resp.StatusCode)
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): 自分のuser id取得に失敗しました: status=%d", resp.StatusCode)
 	}
 
 	var user struct {
-		ID string `json:"id"`
+		ID       string `json:"id"`
+		Username string `json:"username"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
-		return "", fmt.Errorf("notify(fediverse/misskey): user id レスポンスの解析に失敗しました: %w", err)
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): user id レスポンスの解析に失敗しました: %w", err)
 	}
 	if user.ID == "" {
-		return "", fmt.Errorf("notify(fediverse/misskey): レスポンスに id が含まれていません")
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): レスポンスに id が含まれていません")
+	}
+	if user.Username == "" {
+		return misskeySelfInfo{}, fmt.Errorf("notify(fediverse/misskey): レスポンスに username が含まれていません")
 	}
 
 	n.selfID = user.ID
-	return n.selfID, nil
+	n.selfUsername = user.Username
+	return misskeySelfInfo{id: n.selfID, username: n.selfUsername}, nil
 }
 
 func (n *FediverseNotifier) notifyMastodon(ctx context.Context, ev Event) error {

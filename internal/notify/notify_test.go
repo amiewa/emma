@@ -103,20 +103,23 @@ func TestDiscordNotifier_ErrorStatus(t *testing.T) {
 func TestFediverseNotifier_Misskey(t *testing.T) {
 	var iCalls, noteCalls int32
 	var gotVisibleUserIDs []string
+	var gotText string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/i":
 			atomic.AddInt32(&iCalls, 1)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"id": "self-123"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "self-123", "username": "emma-notify"})
 		case "/api/notes/create":
 			atomic.AddInt32(&noteCalls, 1)
 			var body struct {
+				Text           string   `json:"text"`
 				VisibleUserIDs []string `json:"visibleUserIds"`
 				Visibility     string   `json:"visibility"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotVisibleUserIDs = body.VisibleUserIDs
+			gotText = body.Text
 			if body.Visibility != "specified" {
 				t.Errorf("visibility = %q, want specified", body.Visibility)
 			}
@@ -145,6 +148,11 @@ func TestFediverseNotifier_Misskey(t *testing.T) {
 	}
 	if len(gotVisibleUserIDs) != 1 || gotVisibleUserIDs[0] != "self-123" {
 		t.Errorf("visibleUserIds = %v, want [self-123]", gotVisibleUserIDs)
+	}
+	// self-mention が無いと specified ノートでも Misskey の通知が発火しないため、
+	// 本文は必ず @username で始まらなければならない（実運用の通知未達バグの再発防止）。
+	if !strings.HasPrefix(gotText, "@emma-notify ") {
+		t.Errorf("text = %q, want prefix '@emma-notify '", gotText)
 	}
 }
 
@@ -257,6 +265,30 @@ func TestDiscordNotifier_NetworkErrorDoesNotLeakURL(t *testing.T) {
 	}
 }
 
+// TestFediverseNotifier_MisskeyMissingUsernameIsError は、/api/i のレスポンスに
+// username が含まれない場合にエラーとして扱われ、キャッシュされないことを検証する。
+// self-mention 欠如がエラーにならず静かに通知未達となった今回の不具合の裏返しとして、
+// 「フィールドが空ならエラーで気づける」ことを保証する。
+func TestFediverseNotifier_MisskeyMissingUsernameIsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/i":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "self-123"}) // username 欠落
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	n := NewFediverseNotifier("misskey", srv.URL, "token", testClient())
+	ev := Event{TargetName: "misskey-1", EventType: EventGone, Timestamp: time.Now()}
+
+	if err := n.Notify(context.Background(), ev); err == nil {
+		t.Fatal("Notify() error = nil, want error when username is missing from /api/i response")
+	}
+}
+
 func TestFediverseNotifier_UnknownInstanceType(t *testing.T) {
 	n := NewFediverseNotifier("unknown", "https://example.test", "token", testClient())
 	err := n.Notify(context.Background(), Event{TargetName: "t", EventType: EventFailing, Timestamp: time.Now()})
@@ -272,7 +304,7 @@ func TestFediverseNotifier_ConcurrentNotifyCachesSelfIDOnce(t *testing.T) {
 		case "/api/i":
 			atomic.AddInt32(&iCalls, 1)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]string{"id": "self-123"})
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "self-123", "username": "emma-notify"})
 		case "/api/notes/create":
 			w.WriteHeader(http.StatusOK)
 		default:

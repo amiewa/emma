@@ -42,7 +42,7 @@ func TestFetchAll_HTTPSourceSuccess(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStringSlice(t, result.Domains, []string{"example.com", "mailinator.com"})
-	if result.SourcesHadError || result.AllSourcesFailed || result.AllNotModified {
+	if result.SourcesHadError || result.AllSourcesFailed {
 		t.Fatalf("unexpected flags: %+v", result)
 	}
 
@@ -61,12 +61,17 @@ func TestFetchAll_HTTPSourceSuccess(t *testing.T) {
 	}
 }
 
-func TestFetchAll_ETagNotModifiedSkipsOnSecondFetch(t *testing.T) {
+// TestFetchAll_NoConditionalGETAndFullFetchEveryCycle は、emma がドメイン
+// リスト本体を state に保存しないため、条件付き GET を送ってはならないことを
+// 検証する回帰テストである。過去に If-None-Match を送信し 304 を「寄与ゼロ」
+// として扱っていたことで、上流が変更なし（304）を返し続けるだけで統合結果が
+// 実質空に近い値へ崩壊し、misskey（全件上書き方式）で急変ガードが誤発火する
+// 実運用障害が発生した。
+func TestFetchAll_NoConditionalGETAndFullFetchEveryCycle(t *testing.T) {
 	const etag = `"v1"`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
+		if r.Header.Get("If-None-Match") != "" {
+			t.Errorf("If-None-Match ヘッダは送信されないはず: %q", r.Header.Get("If-None-Match"))
 		}
 		w.Header().Set("ETag", etag)
 		_, _ = w.Write([]byte("example.com\n"))
@@ -76,26 +81,22 @@ func TestFetchAll_ETagNotModifiedSkipsOnSecondFetch(t *testing.T) {
 	sources := []config.Source{{Type: "url", URL: srv.URL}}
 	st := &state.SourcesState{}
 
-	// 1回目: ETag なし → 200
+	// 1回目
 	first, err := FetchAll(context.Background(), newTestClient(), sources, st)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	assertStringSlice(t, first.Domains, []string{"example.com"})
 
-	// 2回目: 前回の ETag を送信 → 304 → スキップ
+	// 2回目: 前回と同じ ETag をサーバが返しても、条件付き GET を送らないため
+	// 常に全件取得できる（寄与がゼロに落ちない）。
 	second, err := FetchAll(context.Background(), newTestClient(), sources, st)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !second.AllNotModified {
-		t.Fatalf("2回目は AllNotModified=true になるべき: %+v", second)
-	}
-	if len(second.Domains) != 0 {
-		t.Fatalf("304時の Domains は空であるべき: %v", second.Domains)
-	}
+	assertStringSlice(t, second.Domains, []string{"example.com"})
 	if second.SourcesHadError {
-		t.Fatalf("304はエラーではない: %+v", second)
+		t.Fatalf("unexpected error flag: %+v", second)
 	}
 }
 
@@ -159,15 +160,18 @@ func TestFetchAll_AllSourcesFailedReturnsError(t *testing.T) {
 	}
 }
 
-func TestFetchAll_AllNotModifiedAcrossMultipleSources(t *testing.T) {
+// TestFetchAll_RepeatedCyclesAlwaysFullyFetchEachSource は、上流が同じ ETag を
+// 返し続ける（＝コンテンツ無変更）状況でも、emma が毎サイクル無条件 GET で
+// 全件取得し続けることを検証する。旧実装は条件付き GET により2回目以降が
+// 304 スキップとなり、複数サイクルを跨いだ後の統合結果が空へ収束していた。
+func TestFetchAll_RepeatedCyclesAlwaysFullyFetchEachSource(t *testing.T) {
 	const etag = `"v1"`
 	var hits int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
+		if r.Header.Get("If-None-Match") != "" {
+			t.Errorf("If-None-Match ヘッダは送信されないはず: %q", r.Header.Get("If-None-Match"))
 		}
 		w.Header().Set("ETag", etag)
 		_, _ = w.Write([]byte("example.com\n"))
@@ -177,57 +181,16 @@ func TestFetchAll_AllNotModifiedAcrossMultipleSources(t *testing.T) {
 	sources := []config.Source{{Type: "url", URL: srv.URL}}
 	st := &state.SourcesState{}
 
-	if _, err := FetchAll(context.Background(), newTestClient(), sources, st); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	result, err := FetchAll(context.Background(), newTestClient(), sources, st)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !result.AllNotModified {
-		t.Fatalf("全ソース304のとき AllNotModified=true になるべき: %+v", result)
-	}
-	if atomic.LoadInt32(&hits) != 2 {
-		t.Fatalf("サーバーへのアクセス回数 = %d, want 2", hits)
-	}
-}
-
-func TestFetchAll_NotModifiedWithPartialFailureIsNotAllNotModified(t *testing.T) {
-	const etag = `"v1"`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
+	const cycles = 3
+	for i := 0; i < cycles; i++ {
+		result, err := FetchAll(context.Background(), newTestClient(), sources, st)
+		if err != nil {
+			t.Fatalf("cycle %d: unexpected error: %v", i, err)
 		}
-		w.Header().Set("ETag", etag)
-		_, _ = w.Write([]byte("example.com\n"))
-	}))
-	defer srv.Close()
-
-	sources := []config.Source{
-		{Type: "url", URL: srv.URL},
-		{Type: "file", Path: filepath.Join("testdata", "does-not-exist.txt")},
+		assertStringSlice(t, result.Domains, []string{"example.com"})
 	}
-	st := &state.SourcesState{}
-
-	// 1回目: HTTPソースを200で確立し、ETagを保存する。fileソースは失敗する。
-	if _, err := FetchAll(context.Background(), newTestClient(), sources, st); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// 2回目: HTTPソースは304（スキップ）だが、fileソースは引き続き失敗する。
-	// このとき「304のみ＝変更なし」と誤認識してはならない。SourcesHadError=true
-	// である以上、AllNotModified は false のままであるべき（Critical指摘の再発防止）。
-	result, err := FetchAll(context.Background(), newTestClient(), sources, st)
-	if err != nil {
-		t.Fatalf("一部成功時はエラーを返さないはず: %v", err)
-	}
-	if !result.SourcesHadError {
-		t.Fatalf("SourcesHadError=true になるべき: %+v", result)
-	}
-	if result.AllNotModified {
-		t.Fatalf("SourcesHadError=true のとき AllNotModified は false であるべき: %+v", result)
+	if got := atomic.LoadInt32(&hits); got != cycles {
+		t.Fatalf("サーバーへのアクセス回数 = %d, want %d", got, cycles)
 	}
 }
 

@@ -162,11 +162,6 @@ func (s *Scheduler) runCycle(ctx context.Context) {
 		s.logger.Error("scheduler: ソース状態の保存に失敗しました", "error", err)
 	}
 
-	if fetchResult.AllNotModified {
-		s.logger.Info("scheduler: 全ソースが未更新のため、このサイクルはスキップします")
-		return
-	}
-
 	if fetchResult.SourcesHadError {
 		s.logger.Warn("scheduler: 一部ソースの取得に失敗しました。削除を抑制して継続します")
 		s.notifyEvent(ctx, "(sources)", notify.EventSourceError, "一部ソースの取得に失敗しました（削除を抑制して継続）", 0)
